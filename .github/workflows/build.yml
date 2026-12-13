@@ -1,0 +1,31 @@
+name: Build AstroDenoiseEngine
+on: [push]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ONNX Runtime (DirectML GPU)
+        run: |
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.19.2" -OutFile "ort.zip"
+          Expand-Archive -Path "ort.zip" -DestinationPath "ort"
+
+      - name: Compile C++ Engine
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build EXE
+        run: |
+          cl /O2 /std:c++17 /EHsc /I ort\build\native\include main.cpp /link /LIBPATH:ort\runtimes\win-x64\native onnxruntime.lib /OUT:AstroDenoiseEngine.exe
+          mkdir release
+          copy AstroDenoiseEngine.exe release\
+          copy ort\runtimes\win-x64\native\onnxruntime.dll release\
+          copy ort\runtimes\win-x64\native\DirectML.dll release\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AstroDenoiseEngine-Win64
+          path: release/
