@@ -23,7 +23,6 @@ jobs:
           mkdir release
           copy AstroDenoiseEngine.exe release\
           copy ort\runtimes\win-x64\native\onnxruntime.dll release\
-          copy ort\runtimes\win-x64\native\DirectML.dll release\
 
       - uses: actions/upload-artifact@v4
         with:
