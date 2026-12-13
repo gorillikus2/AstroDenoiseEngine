@@ -119,4 +119,29 @@ int main(int argc, char* argv[]) {
                         size_t idx = static_cast<size_t>(y1 + ty) * W + (x1 + tx);
                         float w_val = win_2d[ty * TILE + tx];
                         accum[idx]   += pred[ty * TILE + tx] * w_val;
-                        weights[idx
+                        weights[idx] += w_val;
+                    }
+                }
+            }
+        }
+
+        for (size_t i = 0; i < plane_size; ++i) {
+            float clean_stf = accum[i] / weights[i];
+            float orig_stf  = stf_plane[i];
+
+            float noise_diff = orig_stf - clean_stf;
+            float signal_weight = std::clamp((orig_stf - 0.25f) * 2.0f, 0.0f, 1.0f);
+            float effective_strength = strength * (1.0f - detail * 0.45f * signal_weight);
+
+            float blended_stf = orig_stf - effective_strength * noise_diff;
+            float linear_val  = inverse_mtf(blended_stf, mt) * (1.0f - sh) + sh;
+            dst_plane[i] = std::clamp(linear_val, 0.0f, 1.0f);
+        }
+    }
+
+    std::ofstream fout(out_bin, std::ios::binary);
+    fout.write(reinterpret_cast<const char*>(img_out.data()), img_out.size() * sizeof(float));
+    fout.close();
+
+    return 0;
+}
