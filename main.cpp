@@ -97,18 +97,18 @@ int main(int argc, char* argv[]) {
         Ort::Session session(env, wModelPath.c_str(), sessionOptions);
         Ort::MemoryInfo memInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-        const int TILE = 256;
+        const int TILE = 512;
         const int OVERLAP = 32;
         const int STEP = TILE - OVERLAP;
 
         int tilesX = (W <= TILE) ? 1 : ((W - OVERLAP + STEP - 1) / STEP);
         int tilesY = (H <= TILE) ? 1 : ((H - OVERLAP + STEP - 1) / STEP);
-        int totalTiles = tilesX * tilesY;
+        int totalTiles = tilesX * tilesY * C;
         int doneTiles = 0;
         int lastPct = -1;
 
         std::vector<float> outAccum(planeSize * C, 0.0f);
-        std::vector<float> weightAccum(planeSize, 0.0f);
+        std::vector<float> weightAccum(planeSize * C, 0.0f);
 
         std::vector<float> win1D(TILE, 1.0f);
         for (int i = 0; i < OVERLAP; ++i) {
@@ -117,60 +117,61 @@ int main(int argc, char* argv[]) {
             win1D[TILE - 1 - i] = w;
         }
 
-        const char* inputNames[]  = { "input" };
-        const char* outputNames[] = { "output" };
-        std::array<int64_t, 4> inputShape = { 1, 3, TILE, TILE };
-        std::vector<float> tileIn(3 * TILE * TILE);
+        Ort::AllocatorWithDefaultOptions allocator;
+        auto inNamePtr  = session.GetInputNameAllocated(0, allocator);
+        auto outNamePtr = session.GetOutputNameAllocated(0, allocator);
+        const char* inputNames[]  = { inNamePtr.get() };
+        const char* outputNames[] = { outNamePtr.get() };
 
-        for (int y = 0; y < H; y += STEP) {
-            int y0 = std::min(y, std::max(0, H - TILE));
-            for (int x = 0; x < W; x += STEP) {
-                int x0 = std::min(x, std::max(0, W - TILE));
+        std::array<int64_t, 4> inputShape = { 1, 1, TILE, TILE };
+        std::vector<float> tileIn(TILE * TILE);
 
-                for (int c = 0; c < 3; ++c) {
-                    int srcC = (C == 3) ? c : 0;
+        for (int c = 0; c < C; ++c) {
+            for (int y = 0; y < H; y += STEP) {
+                int y0 = std::min(y, std::max(0, H - TILE));
+                for (int x = 0; x < W; x += STEP) {
+                    int x0 = std::min(x, std::max(0, W - TILE));
+
                     for (int ty = 0; ty < TILE; ++ty) {
                         int sy = std::min(y0 + ty, H - 1);
                         for (int tx = 0; tx < TILE; ++tx) {
                             int sx = std::min(x0 + tx, W - 1);
-                            tileIn[c * TILE * TILE + ty * TILE + tx] = img[srcC * planeSize + sy * W + sx];
+                            tileIn[ty * TILE + tx] = img[c * planeSize + sy * W + sx];
                         }
                     }
-                }
 
-                Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
-                    memInfo, tileIn.data(), tileIn.size(), inputShape.data(), inputShape.size()
-                );
-                auto outputTensors = session.Run(
-                    Ort::RunOptions{ nullptr }, inputNames, &inputTensor, 1, outputNames, 1
-                );
-                float* tileOut = outputTensors[0].GetTensorMutableData<float>();
+                    Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
+                        memInfo, tileIn.data(), tileIn.size(), inputShape.data(), inputShape.size()
+                    );
+                    auto outputTensors = session.Run(
+                        Ort::RunOptions{ nullptr }, inputNames, &inputTensor, 1, outputNames, 1
+                    );
+                    float* tileOut = outputTensors[0].GetTensorMutableData<float>();
 
-                for (int ty = 0; ty < TILE; ++ty) {
-                    int sy = y0 + ty;
-                    if (sy >= H) continue;
-                    for (int tx = 0; tx < TILE; ++tx) {
-                        int sx = x0 + tx;
-                        if (sx >= W) continue;
-                        float w = win1D[ty] * win1D[tx];
-                        size_t idx = static_cast<size_t>(sy) * W + sx;
-                        weightAccum[idx] += w;
-                        for (int c = 0; c < C; ++c) {
-                            outAccum[c * planeSize + idx] += tileOut[c * TILE * TILE + ty * TILE + tx] * w;
+                    for (int ty = 0; ty < TILE; ++ty) {
+                        int sy = y0 + ty;
+                        if (sy >= H) continue;
+                        for (int tx = 0; tx < TILE; ++tx) {
+                            int sx = x0 + tx;
+                            if (sx >= W) continue;
+                            float w = win1D[ty] * win1D[tx];
+                            size_t idx = static_cast<size_t>(sy) * W + sx;
+                            weightAccum[c * planeSize + idx] += w;
+                            outAccum[c * planeSize + idx] += tileOut[ty * TILE + tx] * w;
                         }
                     }
-                }
 
-                doneTiles++;
-                int pct = (doneTiles * 100) / std::max(1, totalTiles);
-                if (pct >= lastPct + 10 || doneTiles == totalTiles) {
-                    lastPct = pct;
-                    std::cout << "Πρόοδος: " << std::min(100, pct) << "%" << std::endl;
-                }
+                    doneTiles++;
+                    int pct = (doneTiles * 100) / std::max(1, totalTiles);
+                    if (pct >= lastPct + 10 || doneTiles == totalTiles) {
+                        lastPct = pct;
+                        std::cout << "Πρόοδος: " << std::min(100, pct) << "%" << std::endl;
+                    }
 
-                if (x0 + TILE >= W) break;
+                    if (x0 + TILE >= W) break;
+                }
+                if (y0 + TILE >= H) break;
             }
-            if (y0 + TILE >= H) break;
         }
 
         std::vector<float> result(planeSize * C);
@@ -179,7 +180,7 @@ int main(int argc, char* argv[]) {
             float m = midtones[c];
             float invM = 1.0f - m;
             for (size_t i = 0; i < planeSize; ++i) {
-                float denoisedStretched = outAccum[c * planeSize + i] / (weightAccum[i] + 1e-8f);
+                float denoisedStretched = outAccum[c * planeSize + i] / (weightAccum[c * planeSize + i] + 1e-8f);
                 float finalVal = denoisedStretched;
                 if (isLinear) {
                     float unstretched = mtf(std::clamp(denoisedStretched, 0.0f, 1.0f), invM);
