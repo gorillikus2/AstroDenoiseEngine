@@ -1,167 +1,181 @@
 #include <iostream>
 #include <fstream>
 #include <vector>
-#include <array>
+#include <string>
 #include <cmath>
 #include <algorithm>
-#include <string>
-#include <exception>
 #include <onnxruntime_cxx_api.h>
+#include <dml_provider_factory.h>
 
-inline float mtf(float x, float m) {
-    x = std::clamp(x, 0.0f, 1.0f);
-    return ((m - 1.0f) * x) / (((2.0f * m - 1.0f) * x) - m + 1e-8f);
-}
-
-inline float inverse_mtf(float y, float m) {
-    y = std::clamp(y, 0.0f, 1.0f);
-    return (m * y) / (((2.0f * m - 1.0f) * y) - m + 1.0f + 1e-8f);
+float mtf(float x, float m) {
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    return ((m - 1.0f) * x) / (((2.0f * m - 1.0f) * x) - m);
 }
 
 int main(int argc, char* argv[]) {
-    try {
-        if (argc < 11) {
-            std::cerr << "Invalid arguments.\n";
-            return 1;
+    if (argc < 11) {
+        std::cerr << "Usage: AstroDenoiseEngine <in> <out> <model> <W> <H> <C> <strength> <detail> <s0> <m0> ..." << std::endl;
+        return 1;
+    }
+
+    std::string inPath    = argv[1];
+    std::string outPath   = argv[2];
+    std::string modelPath = argv[3];
+    int W = std::stoi(argv[4]);
+    int H = std::stoi(argv[5]);
+    int C = std::stoi(argv[6]);
+    float strength = std::stof(argv[7]);
+    float detail   = std::stof(argv[8]);
+
+    std::vector<float> shadows(C), midtones(C);
+    bool isLinear = false;
+    for (int c = 0; c < C; ++c) {
+        shadows[c]  = std::stof(argv[9 + c * 2]);
+        midtones[c] = std::stof(argv[10 + c * 2]);
+        if (std::abs(midtones[c] - 0.5f) > 1e-4f || shadows[c] > 0.0f) {
+            isLinear = true;
         }
+    }
 
-        std::string in_bin     = argv[1];
-        std::string out_bin    = argv[2];
-        std::string model_path = argv[3];
-        int W = std::stoi(argv[4]);
-        int H = std::stoi(argv[5]);
-        int C = std::stoi(argv[6]);
-        float strength = std::stof(argv[7]);
-        float detail   = std::stof(argv[8]);
+    size_t planeSize = static_cast<size_t>(W) * H;
+    std::vector<float> img(planeSize * C);
+    std::ifstream fIn(inPath, std::ios::binary);
+    if (!fIn) {
+        std::cerr << "Cannot open input file." << std::endl;
+        return 1;
+    }
+    fIn.read(reinterpret_cast<char*>(img.data()), img.size() * sizeof(float));
+    fIn.close();
 
-        std::vector<float> shadows(C), midtones(C);
+    std::vector<float> origImg = img;
+    if (isLinear) {
         for (int c = 0; c < C; ++c) {
-            shadows[c]  = std::stof(argv[9 + c * 2]);
-            midtones[c] = std::stof(argv[10 + c * 2]);
-        }
-
-        size_t plane_size = static_cast<size_t>(W) * H;
-        std::vector<float> img_in(plane_size * C);
-        std::ifstream fin(in_bin, std::ios::binary);
-        if (!fin) {
-            std::cerr << "Cannot open input binary: " << in_bin << "\n";
-            return 2;
-        }
-        fin.read(reinterpret_cast<char*>(img_in.data()), img_in.size() * sizeof(float));
-        fin.close();
-
-        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "AstroDenoise");
-        Ort::SessionOptions session_options;
-        session_options.SetIntraOpNumThreads(4);
-        session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-
-        std::wstring w_model_path(model_path.begin(), model_path.end());
-        Ort::Session session(env, w_model_path.c_str(), session_options);
-
-        Ort::AllocatorWithDefaultOptions allocator;
-        auto in_name_alloc  = session.GetInputNameAllocated(0, allocator);
-        auto out_name_alloc = session.GetOutputNameAllocated(0, allocator);
-        const char* input_names[]  = {in_name_alloc.get()};
-        const char* output_names[] = {out_name_alloc.get()};
-
-        auto type_info = session.GetInputTypeInfo(0);
-        auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
-        auto model_shape = tensor_info.GetShape();
-
-        int TILE = 256;
-        if (model_shape.size() >= 4 && model_shape[2] > 0) {
-            TILE = static_cast<int>(model_shape[2]);
-        }
-        int OVERLAP = std::max(32, TILE / 8);
-        int STRIDE  = TILE - OVERLAP;
-
-        Ort::MemoryInfo memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        std::array<int64_t, 4> input_shape = {1, 1, TILE, TILE};
-
-        std::vector<float> win_1d(TILE);
-        for (int i = 0; i < TILE; ++i) {
-            win_1d[i] = 0.5f * (1.0f - std::cos(2.0f * 3.14159265f * i / (TILE - 1))) + 1e-3f;
-        }
-        std::vector<float> win_2d(TILE * TILE);
-        for (int y = 0; y < TILE; ++y)
-            for (int x = 0; x < TILE; ++x)
-                win_2d[y * TILE + x] = win_1d[y] * win_1d[x];
-
-        std::vector<float> img_out(plane_size * C, 0.0f);
-
-        for (int c = 0; c < C; ++c) {
-            const float* src_plane = img_in.data() + c * plane_size;
-            float* dst_plane       = img_out.data() + c * plane_size;
-            float sh = shadows[c];
-            float mt = midtones[c];
-
-            std::vector<float> stf_plane(plane_size);
-            for (size_t i = 0; i < plane_size; ++i) {
-                float v = (src_plane[i] - sh) / (1.0f - sh + 1e-8f);
-                stf_plane[i] = mtf(v, mt);
+            float s = shadows[c];
+            float m = midtones[c];
+            for (size_t i = 0; i < planeSize; ++i) {
+                float v = (img[c * planeSize + i] - s) / (1.0f - s + 1e-8f);
+                img[c * planeSize + i] = mtf(std::clamp(v, 0.0f, 1.0f), m);
             }
+        }
+    }
 
-            std::vector<float> accum(plane_size, 0.0f);
-            std::vector<float> weights(plane_size, 0.0f);
-            std::vector<float> tile_in(TILE * TILE, 0.0f);
+    Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "AstroDenoise");
+    Ort::SessionOptions sessionOptions;
+    sessionOptions.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    sessionOptions.DisableMemPattern();
+    sessionOptions.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
 
-            for (int y = 0; y < H; y += STRIDE) {
-                for (int x = 0; x < W; x += STRIDE) {
-                    int y1 = std::min(y, std::max(0, H - TILE));
-                    int x1 = std::min(x, std::max(0, W - TILE));
-                    int ph = std::min(TILE, H - y1);
-                    int pw = std::min(TILE, W - x1);
+    bool usingGPU = false;
+    try {
+        OrtApi const& ortApi = Ort::GetApi();
+        OrtDmlApi const* dmlApi = nullptr;
+        ortApi.GetExecutionProviderApi("DML", ORT_API_VERSION, reinterpret_cast<const void**>(&dmlApi));
+        if (dmlApi != nullptr) {
+            OrtStatus* status = dmlApi->SessionOptionsAppendExecutionProvider_DML(sessionOptions, 0);
+            if (status == nullptr) {
+                usingGPU = true;
+                std::cout << "[GPU] DirectML (NVIDIA GPU) ενεργοποιήθηκε!" << std::endl;
+            } else {
+                ortApi.ReleaseStatus(status);
+            }
+        }
+    } catch (...) {}
 
-                    for (int ty = 0; ty < TILE; ++ty) {
-                        int sy = (ty < ph) ? (y1 + ty) : (y1 + std::max(0, 2 * ph - ty - 2));
-                        sy = std::clamp(sy, 0, H - 1);
-                        for (int tx = 0; tx < TILE; ++tx) {
-                            int sx = (tx < pw) ? (x1 + tx) : (x1 + std::max(0, 2 * pw - tx - 2));
-                            sx = std::clamp(sx, 0, W - 1);
-                            tile_in[ty * TILE + tx] = stf_plane[sy * W + sx];
-                        }
-                    }
+    if (!usingGPU) {
+        std::cout << "[CPU] Fallback σε CPU." << std::endl;
+    }
 
-                    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
-                        memory_info, tile_in.data(), tile_in.size(), input_shape.data(), input_shape.size());
+    std::wstring wModelPath(modelPath.begin(), modelPath.end());
+    Ort::Session session(env, wModelPath.c_str(), sessionOptions);
+    Ort::MemoryInfo memInfo = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-                    auto output_tensors = session.Run(
-                        Ort::RunOptions{nullptr}, input_names, &input_tensor, 1, output_names, 1);
+    const int TILE = 256;
+    const int OVERLAP = 32;
+    const int STEP = TILE - OVERLAP;
 
-                    float* pred = output_tensors[0].GetTensorMutableData<float>();
+    std::vector<float> outAccum(planeSize * C, 0.0f);
+    std::vector<float> weightAccum(planeSize, 0.0f);
 
-                    for (int ty = 0; ty < ph; ++ty) {
-                        for (int tx = 0; tx < pw; ++tx) {
-                            size_t idx = static_cast<size_t>(y1 + ty) * W + (x1 + tx);
-                            float w_val = win_2d[ty * TILE + tx];
-                            accum[idx]   += pred[ty * TILE + tx] * w_val;
-                            weights[idx] += w_val;
-                        }
+    std::vector<float> win1D(TILE, 1.0f);
+    for (int i = 0; i < OVERLAP; ++i) {
+        float w = static_cast<float>(i + 1) / (OVERLAP + 1);
+        win1D[i] = w;
+        win1D[TILE - 1 - i] = w;
+    }
+
+    const char* inputNames[]  = { "input" };
+    const char* outputNames[] = { "output" };
+    std::array<int64_t, 4> inputShape = { 1, 3, TILE, TILE };
+    std::vector<float> tileIn(3 * TILE * TILE);
+
+    for (int y = 0; y < H; y += STEP) {
+        int y0 = std::min(y, std::max(0, H - TILE));
+        for (int x = 0; x < W; x += STEP) {
+            int x0 = std::min(x, std::max(0, W - TILE));
+
+            for (int c = 0; c < 3; ++c) {
+                int srcC = (C == 3) ? c : 0;
+                for (int ty = 0; ty < TILE; ++ty) {
+                    int sy = std::min(y0 + ty, H - 1);
+                    for (int tx = 0; tx < TILE; ++tx) {
+                        int sx = std::min(x0 + tx, W - 1);
+                        tileIn[c * TILE * TILE + ty * TILE + tx] = img[srcC * planeSize + sy * W + sx];
                     }
                 }
             }
 
-            for (size_t i = 0; i < plane_size; ++i) {
-                float clean_stf = accum[i] / weights[i];
-                float orig_stf  = stf_plane[i];
+            Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
+                memInfo, tileIn.data(), tileIn.size(), inputShape.data(), inputShape.size()
+            );
+            auto outputTensors = session.Run(
+                Ort::RunOptions{ nullptr }, inputNames, &inputTensor, 1, outputNames, 1
+            );
+            float* tileOut = outputTensors[0].GetTensorMutableData<float>();
 
-                float noise_diff = orig_stf - clean_stf;
-                float signal_weight = std::clamp((orig_stf - 0.25f) * 2.0f, 0.0f, 1.0f);
-                float effective_strength = strength * (1.0f - detail * 0.45f * signal_weight);
-
-                float blended_stf = orig_stf - effective_strength * noise_diff;
-                float linear_val  = inverse_mtf(blended_stf, mt) * (1.0f - sh) + sh;
-                dst_plane[i] = std::clamp(linear_val, 0.0f, 1.0f);
+            for (int ty = 0; ty < TILE; ++ty) {
+                int sy = y0 + ty;
+                if (sy >= H) continue;
+                for (int tx = 0; tx < TILE; ++tx) {
+                    int sx = x0 + tx;
+                    if (sx >= W) continue;
+                    float w = win1D[ty] * win1D[tx];
+                    size_t idx = static_cast<size_t>(sy) * W + sx;
+                    weightAccum[idx] += w;
+                    for (int c = 0; c < C; ++c) {
+                        outAccum[c * planeSize + idx] += tileOut[c * TILE * TILE + ty * TILE + tx] * w;
+                    }
+                }
             }
+            if (x0 + TILE >= W) break;
         }
-
-        std::ofstream fout(out_bin, std::ios::binary);
-        fout.write(reinterpret_cast<const char*>(img_out.data()), img_out.size() * sizeof(float));
-        fout.close();
-
-        return 0;
-    } catch (const std::exception& e) {
-        std::cerr << "Engine Exception: " << e.what() << "\n";
-        return 99;
+        if (y0 + TILE >= H) break;
     }
+
+    std::vector<float> result(planeSize * C);
+    for (int c = 0; c < C; ++c) {
+        float s = shadows[c];
+        float m = midtones[c];
+        float invM = 1.0f - m;
+        for (size_t i = 0; i < planeSize; ++i) {
+            float denoisedStretched = outAccum[c * planeSize + i] / (weightAccum[i] + 1e-8f);
+            float finalVal = denoisedStretched;
+            if (isLinear) {
+                float unstretched = mtf(std::clamp(denoisedStretched, 0.0f, 1.0f), invM);
+                finalVal = unstretched * (1.0f - s) + s;
+            }
+            float orig = origImg[c * planeSize + i];
+            float blended = orig * (1.0f - strength) + finalVal * strength;
+            if (detail > 0.0f) {
+                float highFreq = orig - finalVal;
+                blended += highFreq * detail * strength;
+            }
+            result[c * planeSize + i] = std::clamp(blended, 0.0f, 1.0f);
+        }
+    }
+
+    std::ofstream fOut(outPath, std::ios::binary);
+    fOut.write(reinterpret_cast<const char*>(result.data()), result.size() * sizeof(float));
+    fOut.close();
+    return 0;
 }
