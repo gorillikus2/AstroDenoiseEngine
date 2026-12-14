@@ -7,10 +7,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download ONNX Runtime (NVIDIA CUDA 11.8 GPU)
+      - name: Download ONNX Runtime (DirectML GPU) & DirectML
         run: |
-          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.Gpu/1.16.3" -OutFile "ort.zip"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.16.3" -OutFile "ort.zip"
           Expand-Archive -Path "ort.zip" -DestinationPath "ort"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/1.13.1" -OutFile "dml.zip"
+          Expand-Archive -Path "dml.zip" -DestinationPath "dml"
 
       - name: Compile C++ Engine
         uses: ilammy/msvc-dev-cmd@v1
@@ -23,6 +25,7 @@ jobs:
           mkdir release
           copy AstroDenoiseEngine.exe release\
           copy ort\runtimes\win-x64\native\*.dll release\
+          copy dml\bin\x64-win\DirectML.dll release\
 
       - uses: actions/upload-artifact@v4
         with:
