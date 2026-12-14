@@ -1,11 +1,15 @@
+#define NOMINMAX
+#include <windows.h>
 #include <iostream>
 #include <fstream>
 #include <vector>
 #include <string>
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <onnxruntime_cxx_api.h>
-#include <dml_provider_factory.h>
+
+typedef OrtStatus* (ORT_API_CALL *PFN_OrtSessionOptionsAppendExecutionProvider_DML)(OrtSessionOptions* options, int device_id);
 
 float mtf(float x, float m) {
     if (x <= 0.0f) return 0.0f;
@@ -67,20 +71,22 @@ int main(int argc, char* argv[]) {
     sessionOptions.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
 
     bool usingGPU = false;
-    try {
-        OrtApi const& ortApi = Ort::GetApi();
-        OrtDmlApi const* dmlApi = nullptr;
-        ortApi.GetExecutionProviderApi("DML", ORT_API_VERSION, reinterpret_cast<const void**>(&dmlApi));
-        if (dmlApi != nullptr) {
-            OrtStatus* status = dmlApi->SessionOptionsAppendExecutionProvider_DML(sessionOptions, 0);
+    HMODULE hOrt = GetModuleHandleA("onnxruntime.dll");
+    if (!hOrt) hOrt = LoadLibraryA("onnxruntime.dll");
+    if (hOrt) {
+        auto fnDml = reinterpret_cast<PFN_OrtSessionOptionsAppendExecutionProvider_DML>(
+            GetProcAddress(hOrt, "OrtSessionOptionsAppendExecutionProvider_DML")
+        );
+        if (fnDml) {
+            OrtStatus* status = fnDml(sessionOptions, 0);
             if (status == nullptr) {
                 usingGPU = true;
                 std::cout << "[GPU] DirectML (NVIDIA GPU) ενεργοποιήθηκε!" << std::endl;
             } else {
-                ortApi.ReleaseStatus(status);
+                Ort::GetApi().ReleaseStatus(status);
             }
         }
-    } catch (...) {}
+    }
 
     if (!usingGPU) {
         std::cout << "[CPU] Fallback σε CPU." << std::endl;
